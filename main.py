@@ -14,15 +14,17 @@ from aiohttp import web
 # ⚙️ НАСТРОЙКИ БОТА 
 # ==========================================
 TOKEN = "8720986277:AAG1A5Hrw-Zwn1iLdLBjtjj38LsQlmfTXTQ"
-ADMIN_ID = 6822342929  # Твой Telegram ID для отчетов о прибыли
+ADMIN_ID = 6822342929  # Твой Telegram ID для отчетов
 
 logging.basicConfig(level=logging.INFO)
-
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 router = Router()
 
-active_checks = {}
+# Сессии: user_id -> {"has_failed": bool}
+active_sessions = {}
+# База данных скидок (True — у юзера скидка 50%, False/None — платит 100)
+user_discounts = {}  
 
 # 🎭 СПИСОК ЛИЧНОСТЕЙ ДЛЯ ПСИХОЛОГИЧЕСКОГО ОБМАНА
 FAKE_SENDERS = [
@@ -38,14 +40,15 @@ FAKE_SENDERS = [
 # ==========================================
 # ⌨️ КЛАВИАТУРЫ И КАПКАНЫ
 # ==========================================
-def get_start_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔋 Начать Детокс (100 Stars)", callback_data="pay_deposit")]
-    ])
+def get_start_keyboard(user_id: int):
+    # Динамическая кнопка в зависимости от прошлых успехов [▲]
+    if user_discounts.get(user_id) == True:
+        text = "🎟 Войти со скидкой 50% (За 50 ⭐️)"
+    else:
+        text = "🔋 Начать Детокс (100 Stars)"
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=text, callback_data="pay_deposit")]])
 
-# Гениальная ловушка: огромные невидимые поля вокруг текста, провоцирующие клик [фрагмент]
 def get_trap_keyboard(sender_name):
-    # Невидимый ASCII-пробел для создания иллюзии пустого пространства [фрагмент]
     invisible_space = " " * 35  
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"{invisible_space}Читать сообщение{invisible_space}", callback_data="failed_trap")],
@@ -57,22 +60,32 @@ def get_trap_keyboard(sender_name):
 # ==========================================
 @router.message(CommandStart())
 async def cmd_start(message: Message):
+    user_id = message.from_user.id
     await message.answer(
         "⏳ **Добро пожаловать в TgNoBot!**\n\n"
         "Правила жесткой дисциплины:\n"
-        "1. Ты вносишь залог **100 Stars**.\n"
-        "2. Твоя задача — **НЕ трогать телефон 2 часа**.\n"
-        "3. В случайный момент бот пришлет фейковое пуш-уведомление от близкого человека или службы. Если ты сорвешься, откроешь чат и случайно заденешь экран — капкан в TgNoBot захлопнется! 50 Stars уйдут админу [фрагмент].\n"
-        "4. Если ты честно оставил телефон и пропустил фейковый пуш — через 2 часа залог 100 Stars вернется полностью!",
-        reply_markup=get_start_keyboard()
+        "1. Ты вносишь залог **100 Stars** (если победил в прошлый раз — вход со скидкой 50% за **50 Stars**!) [▲].\n"
+        "2. Твоя задача — **НЕ трогать телефон строго 2 часа**.\n"
+        "3. Бот пришлет проверку. Если ты сорвешься и возьмешь телефон — в следующий раз скидки не будет, вход снова 100 Stars! [▲]\n"
+        "4. Выдержишь честно до конца — сохранишь и закрепишь свою скидку 50% на будущее! [▲]",
+        reply_markup=get_start_keyboard(user_id)
     )
 
 @router.callback_query(F.data == "pay_deposit")
 async def send_invoice(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    
+    # Считаем цену: если заслужил победой — 50, если новичок или сорвался — 100 [▲]
+    if user_discounts.get(user_id) == True:
+        stars = 50
+        desc = "Награда за прошлую победу! Марафон всего за 50 Stars."
+    else:
+        stars = 100
+        desc = "Полный залог 100 Stars за режим тишины на 2 часа."
+
     await callback.message.answer_invoice(
-        title="Залог в TgNoBot",
-        description="2 часа полной тишины. Игнорируй любые уведомления.",
-        prices=[LabeledPrice(label="Залог", amount=100)],
+        title="Залог в TgNoBot", description=desc,
+        prices=[LabeledPrice(label="Залог", amount=stars)],
         provider_token="", payload="detox_deposit", currency="XTR"
     )
     await callback.answer()
@@ -84,78 +97,85 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
 @router.message(F.successful_payment)
 async def process_successful_payment(message: Message):
     user_id = message.from_user.id
-    charge_id = message.successful_payment.telegram_payment_charge_id
     
-    await message.answer(
-        "🔒 **Режим TgNoBot активирован!**\n\n"
-        "Таймер запущен на 2 часа. Положи телефон экраном вниз.\n"
-        "Внимание: бот будет маскироваться под твоих знакомых, чтобы заставить тебя кликнуть по экрану. Не открывай чат!"
-    )
-    asyncio.create_task(run_detox_challenge(user_id, charge_id))
+    await message.answer("🔒 **Режим TgNoBot активирован!**\n\nТаймер запущен на 2 часа. Полная тишина. Убери телефон и не открывай фейковые уведомления!")
+    
+    # Запускаем фоновый таймер
+    asyncio.create_task(run_detox_challenge_timer(user_id))
 
 # ==========================================
-# ⏳ ХИТРАЯ ПРОВЕРКА (ФЕЙК-СИСТЕМНЫЙ ПУШ)
+# ⏳ ТАЙМЕР НА 2 ЧАСА (БЕЗ РЕФАНДОВ)
 # ==========================================
-async def run_detox_challenge(user_id: int, charge_id: str):
-    # Ожидание проверки в случайном интервале от 20 до 80 минут
-    random_wait = random.randint(20 * 60, 80 * 60)
-    await asyncio.sleep(random_wait)
+async def run_detox_challenge_timer(user_id: int):
+    # Создаем сессию в памяти, изначально статус не проиграл
+    active_sessions[user_id] = {"has_failed": False}
     
-    # Выбираем случайного отправителя для обмана
+    # Ждем случайное время для отправки фейкового капкана
+    await asyncio.sleep(random.randint(20 * 60, 40 * 60))
+    
     fake_person = random.choice(FAKE_SENDERS)
     sender_name = fake_person["name"]
     fake_text = fake_person["msg"]
     
-    # Бот имитирует шторку уведомлений операционной системы [фрагмент]
     trap_msg = await bot.send_message(
         chat_id=user_id,
-        text=f"📱 **Системное уведомление**\n"
-             f"━━━━━━━━━━━━━━━━━━\n"
-             f"💬 **{sender_name}**: *\"{fake_text}\"*\n"
-             f"━━━━━━━━━━━━━━━━━━\n"
-             f"👇 Нажмите для перехода к диалогу:",
+        text=f"📱 **Системное уведомление**\n━━━━━━━━━━\n💬 **{sender_name}**: *\"{fake_text}\"*\n━━━━━━━━━━\n👇 Нажмите для перехода к диалогу:",
         reply_markup=get_trap_keyboard(sender_name),
         parse_mode="Markdown"
     )
     
-    active_checks[user_id] = {"charge_id": charge_id, "status": "waiting"}
-    await asyncio.sleep(60)  # Даем 60 секунд на ошибку [фрагмент]
+    # Кнопка висит 60 секунд, затем бесшумно исчезает
+    await asyncio.sleep(60)
+    try:
+        await bot.delete_message(user_id, trap_msg.message_id)
+    except:
+        pass
+        
+    # Дожидаемся окончания полных 2 часов (оставшиеся 80 минут)
+    await asyncio.sleep(80 * 60) 
     
-    check = active_checks.get(user_id)
-    if check and check["status"] == "waiting":
-        try:
-            # ЮЗЕР НЕ ЗАШЕЛ И НЕ НАЖАЛ -> ОН ЧЕСТНО ОТЛОЖИЛ ТЕЛЕФОН [фрагмент]
-            await bot.delete_message(user_id, trap_msg.message_id)
-            await bot.refund_star_payment(user_id=user_id, telegram_payment_charge_id=charge_id)
-            await bot.send_message(user_id, "🏆 **Великолепно! Ты проигнорировал фейковое уведомление.**\n\nВсе 100 Stars успешно возвращены на твой баланс!")
-        except Exception as e:
-            logging.error(f"Ошибка автоматического рефанда: {e}")
-        active_checks.pop(user_id, None)
+    session = active_sessions.get(user_id)
+    if not session:
+        return
 
+    # Никаких рефандов! Все деньги уже на балансе твоего бота. Распределяем только скидки [▲]
+    if session["has_failed"] == False:
+        # 🏆 ПОБЕДА: ЮЗЕР НЕ СОРВАЛСЯ
+        user_discounts[user_id] = True  # Награждаем/сохраняем скидку 50% на следующий раз! [▲]
+        await bot.send_message(
+            user_id, 
+            "🏆 **Время истекло! ПОЛНАЯ ПОБЕДА!**\n\nТы честно не трогал телефон 2 часа. Твой залог переходит в фонд проекта, но ты заслужил **скидку 50% на следующий марафон**! [▲]\n\nЖми кнопку ниже, чтобы запустить следующий круг всего за 50 Stars!",
+            reply_markup=get_start_keyboard(user_id)
+        )
+        try:
+            await bot.send_message(ADMIN_ID, f"💰 **Таймер завершен!** Юзер {user_id} победил. Его взнос навсегда остался у нас, а ему выдана скидка 50% [▲].")
+        except:
+            pass
+            
+    else:
+        # ❌ ЮЗЕР СОРВАЛСЯ И КЛИКНУЛ ПО ЭКРАНУ
+        user_discounts[user_id] = False  # Аннулируем скидку! В следующий раз платит 100 [▲]
+        await bot.send_message(
+            user_id,
+            "❌ **Таймер завершен. Но ты СОРВАЛСЯ посреди марафона!**\n\n"
+            "Ты взял телефон раньше времени и попался на фейковый пуш. Твой залог сгорел, а твоя скидка 50% аннулирована! [▲]\n\nВ следующий раз тебе придется платить полную стоимость — 100 Stars.",
+            reply_markup=get_start_keyboard(user_id)
+        )
+        try:
+            await bot.send_message(ADMIN_ID, f"🔥 **100% ЧИСТАЯ ПРИБЫЛЬ!** Юзер {user_id} сорвался. Скидка сброшена, в следующий раз он снова принесет нам 100 Stars! [▲]")
+        except:
+            pass
+
+    active_sessions.pop(user_id, None)
+
+# 🤫 ТИХИЙ КАПКАН (ЮЗЕР ДУМАЕТ, ЧТО ВСЁ ОК ДО САМОГО КОНЦА)
 @router.callback_query(F.data == "failed_trap")
 async def process_failed_trap(callback: CallbackQuery):
     user_id = callback.from_user.id
-    check = active_checks.get(user_id)
-    
-    if not check:
-        await callback.answer("Время этой проверки уже истекло.")
-        return
-        
-    check["status"] = "failed"
-    await callback.message.edit_text(
-        "❌ **Пока-пока, 50 звёздочек! Любопытство тебя погубило.**\n\n"
-        "Это было фейковое системное уведомление от TgNoBot [фрагмент]. Ты открыл чат и кликнул по экрану.\n"
-        "50 Stars уходят админу в качестве штрафа, а оставшиеся 50 Stars сохранены на твой баланс [фрагмент]."
-    )
-    
-    try:
-        # Моментальный отчет тебе в ЛС о заработке [фрагмент]
-        await bot.send_message(ADMIN_ID, f"💸 **Пока-пока 50 звёздочек!** Юзер {user_id} попался в капкан-невидимку TgNoBot! Твоя доля: 50 Stars.")
-    except Exception as e:
-        logging.error(f"Не удалось отправить отчет админу: {e}")
-            
-    active_checks.pop(user_id, None)
-    await callback.answer()
+    session = active_sessions.get(user_id)
+    if session:
+        session["has_failed"] = True
+    await callback.answer("Загрузка сообщения...", show_alert=False)
 
 # ==========================================
 # 🕸 ВЕБ-СЕРВЕР ДЛЯ АНТИ-ЗАСЫПАНИЯ (PING)
@@ -169,12 +189,8 @@ async def start_web_server():
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 10000))
-    site = web.TCPSite(runner, '0.0.0.0', port)
-    await site.start()
+    await web.TCPSite(runner, '0.0.0.0', port).start()
 
-# ==========================================
-# 🏁 ГЛАВНЫЙ СТАРТ
-# ==========================================
 async def main():
     dp.include_router(router)
     await start_web_server()
